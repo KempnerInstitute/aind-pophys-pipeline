@@ -23,6 +23,10 @@ already on shared storage (see "Shared inputs"), so the example needs no downloa
 Tested: single-plane sessions. The multiplane steps (decrosstalk) have a configuration but were not
 run on this cluster.
 
+Before you start, you need three values: a cluster account, a CPU partition and a GPU partition that
+the account can use. The defaults are the `kempner_dev` account, the `kempner_cpu` partition and the
+`kempner` partition. Check your accounts with `sacctmgr show assoc user=$USER format=account`.
+
 ## Quick start: the example session
 
 1. Connect to the cluster and get the repository:
@@ -41,7 +45,27 @@ run on this cluster.
    cp /path/to/aind-pophys-pipeline/pipeline/kempner_cluster/*.sbatch .
    ```
 
-3. In `kempner_run.env`, set these absolute paths:
+3. Specify the cluster account, the CPU partition and the GPU partition. Set them at the top of
+   `kempner_run.env`:
+
+   | Variable | Value | Default |
+   | --- | --- | --- |
+   | `DEFAULT_ACCOUNT` | Cluster account for every step job | `kempner_dev` |
+   | `DEFAULT_QUEUE` | CPU partition for the CPU steps | `kempner_cpu` |
+   | `GPU_QUEUE` | GPU partition for the Classifier step (one partition only) | `kempner` |
+
+   SLURM reads the head job's account and partition from the `#SBATCH` lines, not from
+   `kempner_run.env`. Set the same account and CPU partition in `run_single_plane.sbatch` and
+   `prepare_inputs.sbatch`:
+
+   ```bash
+   #SBATCH --account=kempner_dev
+   #SBATCH --partition=kempner_cpu
+   ```
+
+   See "Partitions" for the limits of each partition.
+
+4. In `kempner_run.env`, set these absolute paths:
 
    | Variable | Value |
    | --- | --- |
@@ -51,16 +75,15 @@ run on this cluster.
    | `WORKDIR` | Nextflow work folder, about 100 GB for the example |
 
    Put `RESULTS_PATH` and `WORKDIR` on storage that all nodes can reach, for example your lab's
-   netscratch folder. If you do not use the `kempner_dev` account, set `DEFAULT_ACCOUNT` and the
-   `#SBATCH --account` line in `run_single_plane.sbatch` to your account.
+   netscratch folder.
 
-4. Submit the head job:
+5. Submit the head job:
 
    ```bash
    sbatch run_single_plane.sbatch
    ```
 
-5. Monitor the run:
+6. Monitor the run:
 
    ```bash
    squeue -u $USER                          # head job (nf-head) and step jobs (nf-<n>)
@@ -102,9 +125,9 @@ the output, then delete `WORKDIR`.
 
 | Variable | Description | Default in the example file |
 | --- | --- | --- |
-| `DEFAULT_ACCOUNT` | SLURM account for every step | `kempner_dev` |
-| `DEFAULT_QUEUE` | Partition for the CPU steps | `shared` |
-| `GPU_QUEUE` | One partition for the Classifier step | `kempner` |
+| `DEFAULT_ACCOUNT` | Cluster account for every step | `kempner_dev` |
+| `DEFAULT_QUEUE` | CPU partition for the CPU steps | `kempner_cpu` |
+| `GPU_QUEUE` | GPU partition for the Classifier step | `kempner` |
 | `GPU_CLUSTER_OPTIONS` | GPU request for the Classifier step | `--gres=gpu:1` |
 | `NEXTFLOW_ENV` | Conda environment with Nextflow 24.10.4 and OpenJDK 17 | Shared `software/nextflow_v24.10.4` |
 | `NXF_SINGULARITY_LIBRARYDIR` | Folder with the step images (`.img` files) | Shared `images/` |
@@ -117,10 +140,22 @@ the output, then delete `WORKDIR`.
 | `RESULTS_PATH` | Output folder | Placeholder |
 | `WORKDIR` | Nextflow work folder | Placeholder |
 
-Partitions: all Kempner partitions are GPU nodes, and they reject jobs that do not request a GPU.
-The head job and the CPU steps therefore run on `shared`, and only the Classifier step runs on a
-Kempner GPU partition. `GPU_QUEUE` must name one partition: the cluster rejects a comma-separated
-list. To keep a step job off a node, add `--exclude=<node>` to `GPU_CLUSTER_OPTIONS`.
+## Partitions
+
+- CPU partition `kempner_cpu`: the head job, `prepare_inputs.sbatch` and all CPU steps run here. The
+  partition rejects GPU requests. Its QOS gives each user at most 32 CPUs and 128 GB in total over
+  all running jobs, and at most 4 GB per CPU. The head job holds 4 CPUs and 8 GB, so a step job
+  can get at most 28 CPUs and 112 GB. A step that asks for more never starts, and the run waits
+  forever. The step requests in `nextflow_slurm.config` follow these limits (see "How the head job
+  runs").
+- GPU partition `kempner` (A100 40 GB): only the Classifier step runs here. The Kempner GPU
+  partitions reject jobs that do not request a GPU.
+- `DEFAULT_QUEUE` and `GPU_QUEUE` must each name one partition: the cluster rejects a
+  comma-separated list.
+- To keep a step job off a node, add `--exclude=<node>` to `GPU_CLUSTER_OPTIONS`.
+
+If you use another CPU partition, check its limits with `scontrol show partition <name>` and
+`sacctmgr show qos <qos>`, and change the step requests in `nextflow_slurm.config` if necessary.
 
 ## Run your own session
 
@@ -173,19 +208,26 @@ output is `.command.log` in the work folder that the error message names.
 After Nextflow ends, the head job merges every finished step's results into `RESULTS_PATH` (see
 "Troubleshooting") and moves the NWB file into `nwb/`.
 
-Step times and peak memory for the example session:
+Step requests in `nextflow_slurm.config`, and run time and peak memory for the example session:
 
-| Step | Run time | Peak memory |
-| --- | --- | --- |
-| Converter | 3 min 54 s | 3.3 GB |
-| Motion correction | 14 min 13 s | 32.9 GB |
-| Movie QC | 1 min 6 s | 16.9 GB |
-| Extraction | 14 min 3 s | 26.1 GB |
-| dF/F | 16 min 7 s | 11.8 GB |
-| Classifier (A100) | 55 s | 18.9 GB |
-| Event detection | 2 min 27 s | 5.0 GB |
-| NWB packaging | 23 s | 1.0 GB |
-| Metadata aggregation | 7 s | 50 MB |
+| Step | CPUs | Memory | Time limit | Run time | Peak memory |
+| --- | --- | --- | --- | --- | --- |
+| Converter | 16 | 64 GB | 1 day | 3 min 54 s | 3.3 GB |
+| Motion correction | 16 | 64 GB | 1 day | 14 min 13 s | 32.9 GB |
+| Movie QC | 16 | 64 GB | 1 day | 1 min 6 s | 16.9 GB |
+| Extraction | 16 | 64 GB | 1 day | 14 min 3 s | 26.1 GB |
+| dF/F | 8 | 32 GB | 12 h | 16 min 7 s | 11.8 GB |
+| Classifier (GPU) | 1 GPU | partition default | 1 day | 55 s | 18.9 GB |
+| Event detection | 8 | 32 GB | 12 h | 2 min 27 s | 5.0 GB |
+| NWB packaging | 8 | 32 GB | 12 h | 23 s | 1.0 GB |
+| Metadata aggregation | 4 | 16 GB | 4 h | 7 s | 50 MB |
+| Decrosstalk split (multiplane) | 4 | 16 GB | 4 h | — | — |
+| Decrosstalk ROI images (multiplane) | 16 | 64 GB | 1 day | — | — |
+| Head job | 4 | 8 GB | 3 days | 57 min | — |
+
+The example run used `pipeline/` requests (up to 16 CPUs and 128 GB) on the `shared` partition. Each
+CPU request now has 4 GB per CPU, and no step asks for more than 64 GB, about twice the largest
+measured peak. For a larger session, you can raise a step up to 28 CPUs and 112 GB.
 
 ## Results
 
@@ -234,6 +276,10 @@ The pipeline only reads these folders. To pull the images for another tag, use
 
 ## Troubleshooting
 
+- A step job stays pending with the reason `QOSMaxMemoryPerUser` or `QOSMaxCpuPerUserLimit`: your
+  running jobs on `kempner_cpu`, including the head job, already use the per-user limit (32 CPUs,
+  128 GB). The step starts when other jobs end. If no other job of yours runs, the step asks for
+  more than 28 CPUs or 112 GB; lower its request in `nextflow_slurm.config`.
 - A step fails with `[Errno 39] Directory not empty: 'build/bdist...'` while it installs its
   processing library: setuptools cannot build some libraries (for example the dF/F library) in a
   work folder on NFS. `scratch = '/scratch'` in `nextflow_slurm.config` runs every step on
@@ -259,8 +305,10 @@ The pipeline only reads these folders. To pull the images for another tag, use
 ## Changes from pipeline/
 
 - `nextflow_slurm.config`:
-  - CPU steps on `shared` and the Classifier on `kempner`, with `--account` from
+  - CPU steps on `kempner_cpu` and the Classifier on `kempner`, with `--account` from
     `DEFAULT_ACCOUNT` (default `kempner_dev`) on every step
+  - CPU step requests fit the `kempner_cpu` QOS: 4 GB per CPU, at most 16 CPUs and 64 GB per step
+    (`pipeline/` asks for up to 128 GB)
   - Classifier: account plus `GPU_CLUSTER_OPTIONS` (default `--gres=gpu:1`), partition `GPU_QUEUE`
   - `scratch = '/scratch'`: every step runs on node-local disk and copies its outputs back
   - `libraryDir` set from `NXF_SINGULARITY_LIBRARYDIR` (default: the shared image folder), so no

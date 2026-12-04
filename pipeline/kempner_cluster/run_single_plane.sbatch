@@ -40,9 +40,9 @@ bash "$PIPELINE_PATH/slurm_submit.sh" \
     --acquisition_data_type "$ACQUISITION_DATA_TYPE" \
     -resume
 
-# Each step also outputs its whole plane folder, so publishDir drops the nested step files as
-# duplicates (Nextflow dedupPaths) and each step's plane folder replaces the previous one. Merge
-# every finished task's results tree; the aggregator publishes the run-level JSON files itself.
+# Each step outputs its whole plane folder, so publishDir would replace the previous step's folder;
+# nextflow_slurm.config turns it off for every step except the aggregator, which publishes the
+# run-level JSON files. Merge every finished task's results tree instead.
 echo "--- Merging step results into $RESULTS_PATH"
 "$NEXTFLOW_BIN" log last -f status,process,workdir | while IFS=$'\t' read -r status process workdir; do
     if [[ "$status" == COMPLETED || "$status" == CACHED ]] && [[ -d "$workdir/capsule/results" ]]; then

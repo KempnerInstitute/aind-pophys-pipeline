@@ -104,8 +104,9 @@ the account can use. The defaults are the `kempner_dev` account, the `kempner_cp
    Succeeded   : 9
    ```
 
-The example run takes about 1 hour when the step jobs do not wait in the queue. See "Results" for
-the output, then delete `WORKDIR`.
+The example run takes about 1 hour when the step jobs do not wait in the queue. The Classifier job
+can wait longer in the `kempner` GPU queue than all the other steps take to run; in one test run it
+waited 1 h 33 min. See "Results" for the output, then delete `WORKDIR`.
 
 ## Files
 
@@ -206,28 +207,31 @@ Each step job runs in node-local `/scratch` and copies its output back to `WORKD
 output is `.command.log` in the work folder that the error message names.
 
 After Nextflow ends, the head job merges every finished step's results into `RESULTS_PATH` (see
-"Troubleshooting") and moves the NWB file into `nwb/`.
+"Troubleshooting") and moves the NWB file into `nwb/`. Until then, `RESULTS_PATH` holds only
+`nextflow/` and, at the end, the Metadata aggregation files.
 
 Step requests in `nextflow_slurm.config`, and run time and peak memory for the example session:
 
 | Step | CPUs | Memory | Time limit | Run time | Peak memory |
 | --- | --- | --- | --- | --- | --- |
-| Converter | 16 | 64 GB | 1 day | 3 min 54 s | 3.3 GB |
-| Motion correction | 16 | 64 GB | 1 day | 14 min 13 s | 32.9 GB |
-| Movie QC | 16 | 64 GB | 1 day | 1 min 6 s | 16.9 GB |
-| Extraction | 16 | 64 GB | 1 day | 14 min 3 s | 26.1 GB |
-| dF/F | 8 | 32 GB | 12 h | 16 min 7 s | 11.8 GB |
-| Classifier (GPU) | 1 GPU | partition default | 1 day | 55 s | 18.9 GB |
-| Event detection | 8 | 32 GB | 12 h | 2 min 27 s | 5.0 GB |
-| NWB packaging | 8 | 32 GB | 12 h | 23 s | 1.0 GB |
-| Metadata aggregation | 4 | 16 GB | 4 h | 7 s | 50 MB |
+| Converter | 16 | 64 GB | 1 day | 6 min 42 s | 3.3 GB |
+| Motion correction | 16 | 64 GB | 1 day | 16 min 59 s | 32.8 GB |
+| Movie QC | 16 | 64 GB | 1 day | 40 s | 16.9 GB |
+| Extraction | 16 | 64 GB | 1 day | 10 min 4 s | 26.1 GB |
+| dF/F | 8 | 32 GB | 12 h | 5 min 33 s | 24.8 GB |
+| Classifier (GPU) | 1 GPU | partition default | 1 day | 53 s | 18.6 GB |
+| Event detection | 8 | 32 GB | 12 h | 3 min 27 s | 9.6 GB |
+| NWB packaging | 8 | 32 GB | 12 h | 19 s | 0.6 GB |
+| Metadata aggregation | 4 | 16 GB | 4 h | 5 s | 82 MB |
 | Decrosstalk split (multiplane) | 4 | 16 GB | 4 h | — | — |
 | Decrosstalk ROI images (multiplane) | 16 | 64 GB | 1 day | — | — |
-| Head job | 4 | 8 GB | 3 days | 57 min | — |
+| Head job | 4 | 8 GB | 3 days | about 50 min, plus queue waits | — |
 
-The example run used `pipeline/` requests (up to 16 CPUs and 128 GB) on the `shared` partition. Each
-CPU request now has 4 GB per CPU, and no step asks for more than 64 GB, about twice the largest
-measured peak. For a larger session, you can raise a step up to 28 CPUs and 112 GB.
+The run times and peaks come from the example run on `kempner_cpu` and `kempner` with these
+requests (`realtime` and `peak_rss` in `trace.txt`). No step asks for more than 64 GB, about twice
+the largest peak. dF/F uses all its CPUs, and its peak memory grows with them: 11.8 GB with 4 CPUs,
+24.8 GB with 8 CPUs. If you give dF/F more CPUs, give it more memory too. For a larger session, you
+can raise a step up to 28 CPUs and 112 GB.
 
 ## Results
 
@@ -294,13 +298,15 @@ The pipeline only reads these folders. To pull the images for another tag, use
   field required, `modality`, `platform`, `label` not permitted): the session has a v1
   `data_description.json`. Run `prepare_inputs.sbatch` again; it upgrades the file. All steps run
   again after the upgrade, because every step reads the session JSON files.
-- `RESULTS_PATH/plane_0` holds only one step folder (for example `events/`): every step also
-  outputs its whole plane folder, so Nextflow's `publishDir` drops the nested step files as
-  duplicates and each step's plane folder replaces the previous one. This is a `main.nf` issue on
-  SLURM and local runs. `run_single_plane.sbatch` fixes the result after Nextflow ends: it lists
-  the run's tasks with `nextflow log last` and merges each task's `capsule/results` into
-  `RESULTS_PATH` with `rsync`. To repair an older run, submit the head job again; `-resume` reuses
-  all steps and the merge runs.
+- The run stops with `Failed to publish file: .../capsule/results/plane_0` and
+  `DirectoryNotEmptyException`, or `RESULTS_PATH/plane_0` holds only one step folder (for example
+  `events/`): in `main.nf`, every step publishes its whole plane folder to `RESULTS_PATH`, and each
+  publish replaces the previous step's folder. If a step ends while the previous step's copy still
+  runs, the delete fails and Nextflow stops the run. This is a `main.nf` issue on SLURM and local
+  runs. `nextflow_slurm.config` turns off `publishDir` for all steps except Metadata aggregation.
+  After Nextflow ends, `run_single_plane.sbatch` lists the run's tasks with `nextflow log last` and
+  merges each task's `capsule/results` into `RESULTS_PATH` with `rsync`. To repair an older run,
+  submit the head job again; `-resume` reuses all steps and the merge runs.
 
 ## Changes from pipeline/
 
@@ -311,6 +317,8 @@ The pipeline only reads these folders. To pull the images for another tag, use
     (`pipeline/` asks for up to 128 GB)
   - Classifier: account plus `GPU_CLUSTER_OPTIONS` (default `--gres=gpu:1`), partition `GPU_QUEUE`
   - `scratch = '/scratch'`: every step runs on node-local disk and copies its outputs back
+  - `publishDir` turned off for all steps except Metadata aggregation; the head job merges the step
+    results (see "Troubleshooting")
   - `libraryDir` set from `NXF_SINGULARITY_LIBRARYDIR` (default: the shared image folder), so no
     step pulls an image
   - step jobs named `nf-<n>`, because SLURM job names are visible to all users

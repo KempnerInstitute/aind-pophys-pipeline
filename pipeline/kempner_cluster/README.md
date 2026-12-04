@@ -119,6 +119,11 @@ waited 1 h 33 min. See "Results" for the output, then delete `WORKDIR`.
 | `nextflow_slurm.config` | Kempner SLURM configuration (see "Changes from pipeline/") |
 | `main.nf`, `images.json`, `process_versions.env`, `nextflow.config` | Unchanged copies from `pipeline/` |
 | `slurm_submit.sh`, `preflight.sh`, `run_local.sh`, `nextflow_local.config` | Copies from `pipeline/`; default paths point to the repository root |
+| `benchmark/classifier_<gpu>.sbatch` | GPU benchmark job for one GPU type (see "GPU benchmark") |
+| `benchmark/run_classifier_benchmark.sh` | Runs the Classifier task again on one GPU and times each phase |
+| `benchmark/compare_classification.py` | Compares a benchmark output with the reference run (runs in the classifier image) |
+| `benchmark/summarize.py` | Makes `summary.tsv` for one job and the results table for all jobs |
+| `benchmark/summarize_pipeline.py` | Compares full pipeline runs: end-to-end time, queue waits, billing |
 
 ## Settings
 
@@ -140,6 +145,8 @@ waited 1 h 33 min. See "Results" for the output, then delete `WORKDIR`.
 | `ACQUISITION_DATA_TYPE` | `single` or `multiplane` | `single` |
 | `RESULTS_PATH` | Output folder | Placeholder |
 | `WORKDIR` | Nextflow work folder | Placeholder |
+| `BENCHMARK_PATH` | Output folder of the GPU benchmark | Placeholder |
+| `BENCHMARK_REPEATS` | Number of timed (warm) runs per GPU benchmark job | `10` |
 
 ## Partitions
 
@@ -277,6 +284,173 @@ that `kempner_run.env.example` uses:
 
 The pipeline only reads these folders. To pull the images for another tag, use
 `environment/pull_all.sbatch`.
+
+## GPU benchmark
+
+`benchmark/` measures the Classifier step on the four Kempner GPU types. The Classifier is the only
+step that uses a GPU, and only for the ROInet model. The other steps run on `kempner_cpu` and do not
+change with the GPU type. The benchmark does not run the pipeline: it runs the Classifier task
+again on the Extraction output of a finished run.
+
+| Job script | Partition | GPU |
+| --- | --- | --- |
+| `classifier_a100.sbatch` | `kempner` | A100-SXM4 40 GB |
+| `classifier_h100.sbatch` | `kempner_h100` | H100 80 GB HBM3 |
+| `classifier_h200.sbatch` | `kempner_h200` | H200 |
+| `classifier_rtx.sbatch` | `kempner_rtx` | RTX PRO 6000 Blackwell |
+
+To run the benchmark:
+
+1. Finish a pipeline run. `RESULTS_PATH` must hold `plane_0/extraction/` (the input) and
+   `plane_0/classification/` (the reference for the output check).
+2. In `kempner_run.env`, set `BENCHMARK_PATH`. `BENCHMARK_REPEATS` sets the number of warm runs.
+3. From the run directory, copy the job scripts and submit them:
+
+   ```bash
+   cp /path/to/aind-pophys-pipeline/pipeline/kempner_cluster/benchmark/*.sbatch .
+   sbatch classifier_a100.sbatch
+   sbatch classifier_h100.sbatch
+   sbatch classifier_h200.sbatch
+   sbatch classifier_rtx.sbatch
+   ```
+
+4. When the jobs end, make the results table:
+
+   ```bash
+   python3 /path/to/aind-pophys-pipeline/pipeline/kempner_cluster/benchmark/summarize.py $BENCHMARK_PATH
+   ```
+
+Each job asks for 16 CPUs and 60 GB, the same request as the Classifier step. The job:
+
+1. Copies the inputs and the model files to node-local `/scratch`.
+2. Installs the classifier library once and records the time.
+3. Runs the Classifier task one time cold and `BENCHMARK_REPEATS` times warm. It uses the
+   container options of `nextflow_slurm.config` and the shell functions of `main.nf`.
+4. Samples `nvidia-smi` every 0.25 s and compares each output with the reference. The task output
+   and the GPU samples stay on node-local disk until each run ends, because write stalls on the
+   shared file system delayed the time stamps by up to 21 s.
+5. Writes `BENCHMARK_PATH/<partition>-<jobid>/`:
+   - `env.txt`: node, CPU, GPU, driver, PyTorch and CUDA versions, billing weight
+   - `install.log`, `gpu.csv`
+   - `rep-<i>/run.log` (task output with a time stamp on each line), `rep-<i>/compare.json`
+   - `summary.tsv`: one row per run
+
+The table columns:
+
+- ROInet pass: from `starting: running data through network` to `completed: running data through
+  network`. This is the GPU part of the step.
+- Batches/s: from the progress bar of the ROInet pass.
+- ROI images: CPU work before the ROInet pass.
+- Classification stage: from the library's `stage_start` to `stage_complete`. It includes the ROI
+  images, the ROInet pass and the ONNX soma and dendrite models, which run on the CPU.
+- Repetition: the full task, from container start to exit, without the library install. Medians
+  are over the warm runs; Cold run is run 0.
+- Billing per repetition: the job's billing weight multiplied by the repetition time.
+- Output check: `pass` when the device is `cuda:0` and every integer and label dataset is the same
+  as in the reference. Max float diff is the largest difference in a float dataset.
+
+### Classifier results
+
+Results for the example session (one plane, 32 ROInet batches), measured on 2026-12-04. Values are
+medians of 10 warm runs.
+
+| GPU | Host CPU | ROInet pass (s) | Batches/s | ROI images (s) | Classification stage (s) | Repetition (s) | Cold run (s) | Peak GPU memory (GiB) | GPU util. in pass (%) | Billing per repetition (billing-h) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A100-SXM4 40 GB | Intel Xeon Platinum 8358 | 3.17 | 10.1 | 1.82 | 18.7 | 34.8 | 35.5 | 0.78 | 8 | 8.2 |
+| H100 80 GB HBM3 | AMD EPYC 9454 | 2.87 | 11.2 | 1.48 | 19.0 | 34.4 | 41.9 | 0.96 | 7 | 25.5 |
+| H200 | AMD EPYC 9374F | 2.62 | 12.2 | 1.31 | 16.2 | 30.7 | 37.0 | 0.96 | 1 | 22.8 |
+| RTX PRO 6000 Blackwell | AMD EPYC 9555 | 2.36 | 13.6 | 1.08 | 15.8 | 28.5 | 30.5 | 0.96 | 3 | 5.6 |
+
+- All 44 outputs passed the check. The labels are the same as in the reference run (A100).
+  `soma/probabilities` and `dendrites/probabilities` differ by at most 1.9e-4 on the H100, H200 and
+  RTX PRO 6000.
+- The PyTorch build in the classifier image has sm_120 kernels, so the RTX PRO 6000 needs no other
+  image.
+- The host CPU sets most of the step time. In the ROInet pass, 16 PyTorch DataLoader workers
+  (`CO_CPUS`) prepare the ROI images on the CPU. The GPU is busy for less than 15% of the pass. The
+  ROInet pass times thus have the same order as the ROI images times, which use only the CPU. H100
+  and H200 have the same GPU architecture, but the H200 nodes have a faster CPU and a shorter pass.
+  The benchmark cannot measure the GPU speed apart from the CPU speed for this model.
+- The Classifier task takes less than 1 min of a pipeline run of about 50 min. The GPU type changes
+  the run time by a few seconds. The queue wait and the billing weight have a larger effect: the
+  RTX PRO 6000 partition gave the shortest step and the lowest billing, about 70% of the A100
+  billing and 25% of the H100 and H200 billing.
+
+### End-to-end runs
+
+To compare full pipeline runs, run the pipeline one time for each GPU partition. Only the
+Classifier job changes partition; the other steps stay on `DEFAULT_QUEUE`.
+
+1. Make one run directory for each GPU partition, with its own `kempner_run.env` and a copy of
+   `run_single_plane.sbatch`. In each `kempner_run.env`, set `GPU_QUEUE` to the partition, and set
+   a new `RESULTS_PATH` and `WORKDIR`. A new run directory and `WORKDIR` give a fresh run, because
+   `-resume` finds no earlier tasks.
+2. Submit the runs one after the other. Submit the first head job, then add
+   `#SBATCH --dependency=afterany:<job ID of the previous head job>` to each next copy before you
+   submit it. The `kempner_cpu` QOS (32 CPUs and 128 GB per user) cannot hold the steps of two runs
+   at the same time, so runs at the same time wait for each other and the times are not comparable.
+3. When the runs end, make the tables:
+
+   ```bash
+   python3 /path/to/aind-pophys-pipeline/pipeline/kempner_cluster/benchmark/summarize_pipeline.py \
+       /path/to/results-a100 /path/to/results-h100 /path/to/results-h200 /path/to/results-rtx
+   ```
+
+The script reads `nextflow/trace.txt` of each run for the step job IDs, and `sacct` for the times
+and the billing weight of each job. The table columns:
+
+- End to end: from the submission of the first step job to the end of the last step job. It does
+  not include the queue wait of the head job or the merge of the results after the run.
+- Classifier queue wait: from the submission to the start of the Classifier job.
+- Classifier job: the Slurm run time of the Classifier job, with the library install and the
+  container start.
+- Classifier slack: from the end of the Classifier job to the end of the last other step before the
+  NWB step. The NWB step needs both the Classifier and the event detection outputs. A negative
+  value is the time that the NWB step waited for the Classifier.
+- CPU steps run time and queue wait: the sums over all step jobs except the Classifier.
+- Billing: the billing weight of each job multiplied by its run time. The head job is not included.
+
+### End-to-end results
+
+Four fresh runs of the example session on 2026-12-04, one after the other. The CPU steps ran on
+`kempner_cpu` in every run. A run started when the CPU steps of the run before it had ended, so
+the CPU steps of two runs never ran at the same time.
+
+| Classifier partition | End to end | Classifier queue wait | Classifier job | Classifier slack | CPU steps run time | CPU steps queue wait | CPU steps billing (billing-h) | Classifier billing (billing-h) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `kempner` (A100) | 2:49:27 | 1:52:48 | 0:01:22 | -1:41:32 | 1:04:31 | 0:03:35 | 19.2 | 19.5 |
+| `kempner_h100` (H100) | 0:53:17 | 0:03:59 | 0:01:28 | 0:06:47 | 0:49:00 | 0:04:19 | 14.5 | 65.2 |
+| `kempner_h200` (H200) | 1:52:59 | 0:44:46 | 0:01:29 | -0:04:52 | 1:14:54 | 0:32:59 | 22.8 | 66.0 |
+| `kempner_rtx` (RTX PRO 6000) | 1:22:16 | 0:00:04 | 0:00:58 | 0:13:08 | 0:55:57 | 0:27:35 | 16.9 | 11.3 |
+
+| Step job run time | `kempner` | `kempner_h100` | `kempner_h200` | `kempner_rtx` |
+| --- | --- | --- | --- | --- |
+| Converter | 0:09:25 | 0:08:54 | 0:10:41 | 0:09:04 |
+| Motion correction | 0:24:43 | 0:14:43 | 0:37:18 | 0:26:08 |
+| Movie QC | 0:01:08 | 0:01:14 | 0:01:17 | 0:00:51 |
+| Extraction | 0:15:28 | 0:13:04 | 0:12:45 | 0:09:46 |
+| dF/F | 0:08:59 | 0:05:43 | 0:08:58 | 0:05:35 |
+| Event detection | 0:03:28 | 0:04:04 | 0:02:39 | 0:03:30 |
+| Classifier | 0:01:22 | 0:01:28 | 0:01:29 | 0:00:58 |
+| NWB packaging | 0:01:09 | 0:01:08 | 0:01:02 | 0:00:44 |
+| Metadata aggregation | 0:00:11 | 0:00:10 | 0:00:14 | 0:00:19 |
+
+- All four runs completed all 9 steps.
+- The queue waits set the end-to-end time, not the GPU. The Classifier runs at the same time as
+  dF/F and event detection, so it delays the run only when its queue wait is longer than those two
+  steps. The A100 Classifier waited 1 h 53 min and delayed the NWB step by 1 h 42 min. The H200
+  Classifier waited 45 min and delayed it by 5 min. The H100 and RTX PRO 6000 Classifiers finished
+  before event detection and did not delay the run.
+- The Classifier job took 58 s to 89 s on every GPU type, with the library install. The GPU queue
+  wait went from 4 s to 1 h 53 min on the same day. A queue wait depends on the load at the time of
+  the run, so one run per partition does not show which partition is faster to start.
+- The CPU steps changed more from run to run than the Classifier changed between GPU types. Motion
+  correction took 14.7 min to 37.3 min with the same inputs, on different `kempner_cpu` nodes that
+  other jobs share. The CPU steps queue wait came from the load on `kempner_cpu` and from other
+  jobs of the same user, which count against the same QOS limit.
+- The Classifier billing follows the GPU billing weight: the RTX PRO 6000 Classifier cost 11.3
+  billing-h, less than all CPU steps of its run. On H100 and H200, the Classifier cost 2.9 to 4.5
+  times the billing of all CPU steps of its run.
 
 ## Troubleshooting
 

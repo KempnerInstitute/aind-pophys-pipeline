@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=nf-prepare
 #SBATCH --account=kempner_dev
-#SBATCH --partition=shared
+#SBATCH --partition=kempner_cpu
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8

@@ -25,7 +25,7 @@ run on this cluster.
 
 Before you start, you need three values: a cluster account, a CPU partition and a GPU partition that
 the account can use. The defaults are the `kempner_dev` account, the `kempner_cpu` partition and the
-`kempner` partition. Check your accounts with `sacctmgr show assoc user=$USER format=account`.
+`kempner_rtx` partition. Check your accounts with `sacctmgr show assoc user=$USER format=account`.
 
 ## Quick start: the example session
 
@@ -52,7 +52,7 @@ the account can use. The defaults are the `kempner_dev` account, the `kempner_cp
    | --- | --- | --- |
    | `DEFAULT_ACCOUNT` | Cluster account for every step job | `kempner_dev` |
    | `DEFAULT_QUEUE` | CPU partition for the CPU steps | `kempner_cpu` |
-   | `GPU_QUEUE` | GPU partition for the Classifier step (one partition only) | `kempner` |
+   | `GPU_QUEUE` | GPU partition for the Classifier step (one partition only) | `kempner_rtx` |
 
    SLURM reads the head job's account and partition from the `#SBATCH` lines, not from
    `kempner_run.env`. Set the same account and CPU partition in `run_single_plane.sbatch` and
@@ -105,8 +105,8 @@ the account can use. The defaults are the `kempner_dev` account, the `kempner_cp
    ```
 
 The example run takes about 1 hour when the step jobs do not wait in the queue. The Classifier job
-can wait longer in the `kempner` GPU queue than all the other steps take to run; in one test run it
-waited 1 h 33 min. See "Results" for the output, then delete `WORKDIR`.
+can wait longer in the GPU queue than all the other steps take to run; in one test run on `kempner`
+it waited 1 h 33 min. See "Results" for the output, then delete `WORKDIR`.
 
 ## Files
 
@@ -133,7 +133,7 @@ waited 1 h 33 min. See "Results" for the output, then delete `WORKDIR`.
 | --- | --- | --- |
 | `DEFAULT_ACCOUNT` | Cluster account for every step | `kempner_dev` |
 | `DEFAULT_QUEUE` | CPU partition for the CPU steps | `kempner_cpu` |
-| `GPU_QUEUE` | GPU partition for the Classifier step | `kempner` |
+| `GPU_QUEUE` | GPU partition for the Classifier step | `kempner_rtx` |
 | `GPU_CLUSTER_OPTIONS` | GPU request for the Classifier step | `--gres=gpu:1` |
 | `NEXTFLOW_ENV` | Conda environment with Nextflow 24.10.4 and OpenJDK 17 | Shared `software/nextflow_v24.10.4` |
 | `NXF_SINGULARITY_LIBRARYDIR` | Folder with the step images (`.img` files) | Shared `images/` |
@@ -156,8 +156,10 @@ waited 1 h 33 min. See "Results" for the output, then delete `WORKDIR`.
   can get at most 28 CPUs and 112 GB. A step that asks for more never starts, and the run waits
   forever. The step requests in `nextflow_slurm.config` follow these limits (see "How the head job
   runs").
-- GPU partition `kempner` (A100 40 GB): only the Classifier step runs here. The Kempner GPU
-  partitions reject jobs that do not request a GPU.
+- GPU partition `kempner_rtx` (RTX PRO 6000 Blackwell, 96 GB): only the Classifier step runs here.
+  In the GPU benchmark, it gave the shortest Classifier job and the lowest billing. `kempner`,
+  `kempner_h100` and `kempner_h200` also work (see "GPU benchmark"). The Kempner GPU partitions
+  reject jobs that do not request a GPU.
 - `DEFAULT_QUEUE` and `GPU_QUEUE` must each name one partition: the cluster rejects a
   comma-separated list.
 - To keep a step job off a node, add `--exclude=<node>` to `GPU_CLUSTER_OPTIONS`.
@@ -485,7 +487,7 @@ the CPU steps of two runs never ran at the same time.
 ## Changes from pipeline/
 
 - `nextflow_slurm.config`:
-  - CPU steps on `kempner_cpu` and the Classifier on `kempner`, with `--account` from
+  - CPU steps on `kempner_cpu` and the Classifier on `kempner_rtx`, with `--account` from
     `DEFAULT_ACCOUNT` (default `kempner_dev`) on every step
   - CPU step requests fit the `kempner_cpu` QOS: 4 GB per CPU, at most 16 CPUs and 64 GB per step
     (`pipeline/` asks for up to 128 GB)
